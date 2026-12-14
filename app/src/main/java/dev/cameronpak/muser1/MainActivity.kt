@@ -185,7 +185,7 @@ class MainActivity : MuseActivity() {
             resting = true; setBrightness(.02f)
             if (timeout == 0) return@launch
             val charging = getSystemService(android.os.BatteryManager::class.java).isCharging
-            delay(if (charging) 10 * 60_000L else timeout * 1000L - dimAfter) // on the charger it stays dim for ten minutes first
+            delay(if (charging && stayDimOnCharger()) 10 * 60_000L else timeout * 1000L - dimAfter) // on the charger it stays dim for ten minutes first, unless the owner switched that off
             if (busy) stayAwake() else sleepScreen()
         }
     }
@@ -196,6 +196,8 @@ class MainActivity : MuseActivity() {
         screen.keepScreenOn = false
         SideButtonService.instance?.screenOff()
     }
+    /** Settings > Appearance: on the charger, stay dim for ten minutes before switching off. On by default. */
+    private fun stayDimOnCharger() = getSharedPreferences("gadget_ui", MODE_PRIVATE).getBoolean("stay_dim_on_charger", true)
     /** Light the screen for something Muse has to say. */
     @Suppress("DEPRECATION")
     private fun wakeScreen() {
@@ -607,6 +609,10 @@ class MainActivity : MuseActivity() {
                     SettingsRow("Appearance", "Screen timeout", { screenTimeoutLabel() }) {
                         val steps = intArrayOf(30, 60, 120, 300, 0); val at = steps.indexOf(ui.getInt("screen_timeout", 120))
                         ui.edit().putInt("screen_timeout", steps[(at + 1).mod(steps.size)]).apply(); stayAwake() },
+                    SettingsRow("Appearance", "Stay dim on charger", { if (ui.getBoolean("stay_dim_on_charger", true)) "On" else "Off" }) {
+                        // On the charger the screen stays dim for ten minutes before switching off.
+                        // Off: it follows the same schedule as on battery.
+                        ui.edit().putBoolean("stay_dim_on_charger", !ui.getBoolean("stay_dim_on_charger", true)).apply() },
                     SettingsRow("Appearance", "Rotation", { tumble.label }) {
                         // Whether the Muse tumbles over when the device is held upside down: as Android's rotation lock says, always, or never.
                         ui.edit().putString("tumble", tumble.next().stored).apply() },
