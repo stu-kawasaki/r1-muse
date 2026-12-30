@@ -53,8 +53,9 @@ internal class MuseScreen(
         if (!simple) return
         message.gravity = if (sides) Gravity.START else Gravity.CENTER_HORIZONTAL
         // The first message starts under the Muse in the corner, so nothing is hidden with the page at its top.
-        if (sides) message.setPadding(dp(20), maxOf(dp(54), ChatLayout.avatar(resources.displayMetrics.widthPixels, dp(16)).side + dp(26)), dp(20), dp(15))
-        else message.setPadding(dp(20), dp(54), dp(20), dp(15))
+        val clear = if (sides) maxOf(dp(54), ChatLayout.avatar(resources.displayMetrics.widthPixels, dp(16)).side + dp(26)) else dp(54)
+        column.setPadding(0, clear - dp(13), 0, 0)
+        message.setPadding(dp(20), dp(13), dp(20), dp(15)) // 13: a bubble is drawn that far above its words
         message.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         scroll.setPadding(dp(8), 0, dp(8), if (sides) dp(12) else (min(resources.displayMetrics.widthPixels * .32f, resources.displayMetrics.heightPixels * .25f)).toInt() + dp(4))
     }
@@ -379,7 +380,7 @@ internal class MuseScreen(
             val lines = message.layout ?: return@post
             val top = lines.getLineTop(lines.getLineForOffset(text.getSpanStart(last)))
             applyingScroll = true
-            scroll.scrollTo(0, (message.top + top - dp(16)).coerceAtLeast(0))
+            scroll.scrollTo(0, (message.top - column.paddingTop + top - dp(16)).coerceAtLeast(0))
             applyingScroll = false
             updateLatestButton()
         } }
@@ -966,8 +967,7 @@ internal class MuseScreen(
             readingPaused = true
             followingLatest = false
             applyingScroll = true
-            scroll.scrollTo(0, (scroll.scrollY + direction * dp(48)).coerceIn(0,
-                (message.height + scroll.paddingBottom - scroll.height).coerceAtLeast(0)))
+            scroll.scrollTo(0, (scroll.scrollY + direction * dp(48)).coerceIn(0, bottomScroll()))
             applyingScroll = false
             updateLatestButton()
         }
@@ -995,8 +995,7 @@ internal class MuseScreen(
         val line = layout.getLineForOffset((start + readingOffset).coerceIn(0, message.length()))
         val top = layout.getLineTop(line)
         applyingScroll = true
-        scroll.scrollTo(0, (top - dp(36)).coerceIn(0,
-            (message.height + scroll.paddingBottom - scroll.height).coerceAtLeast(0)))
+        scroll.scrollTo(0, (message.top - column.paddingTop + top - dp(36)).coerceIn(0, bottomScroll()))
         applyingScroll = false
         updateLatestButton()
     }
@@ -1150,7 +1149,7 @@ internal class MuseScreen(
     /** Local addition: marks one message so the conversation page can draw a bubble behind it. */
     private class Bubble(val fill: Int, val indent: Int = 0, val full: Boolean = false, val snug: Boolean = false, val sides: Boolean = true) { var wide = 0f; var measured: android.text.Layout? = null }
     private val bubblePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    val message = object : TextView(context) {
+    private inner class Words : TextView(context) {
         override fun onDraw(canvas: Canvas) {
             // Local addition: the Charm's conversation, as seen in owners' videos: each message in a
             // full-width rounded bubble, the owner's in the Muse's colour and Muse's in near-white.
@@ -1178,15 +1177,31 @@ internal class MuseScreen(
                 }
             }
             super.onDraw(canvas)
-            if (voiceIndicator != null && isShown) postInvalidateOnAnimation()
+            if (this === message && voiceIndicator != null && isShown) postInvalidateOnAnimation()
         }
-    }.apply {
+    }
+    /** The latest turns, from [tailStart] on: everything live is drawn here. Older turns are in [older], above it. */
+    val message: TextView = Words().apply {
         textSize = ReadingSettings.size(context)
         setTextColor(cream)
         typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
         includeFontPadding = false
         setLineSpacing(dp(3).toFloat(), 1f)
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+    }
+    /** One run of older turns, [from] until [to], in a text view of its own so that later changes do not lay it out again. */
+    private class OlderBlock(val from: Int, val to: Int, val view: TextView, var shown: List<ConversationTurn>)
+    /** Older turns on the page, oldest first and without gaps: they cover [olderFrom] until [tailStart]. */
+    private val older = mutableListOf<OlderBlock>()
+    /** The first turn drawn in [message]; -1 when it holds no conversation. */
+    private var tailStart = -1
+    private var olderFrom = -1
+    private var olderLook: Any? = null
+    private var olderPosted = false
+    private val loadOlder = Runnable { olderPosted = false; if (canLoadOlder()) addOlderAbove() }
+    private val column = android.widget.LinearLayout(context).apply {
+        orientation = android.widget.LinearLayout.VERTICAL
+        addView(message, android.widget.LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
     }
     private val scroll: ScrollView = ScrollView(context).apply {
         isFocusableInTouchMode = true
@@ -1196,12 +1211,13 @@ internal class MuseScreen(
         overScrollMode = View.OVER_SCROLL_NEVER
         clipToPadding = false
         setPadding(dp(26), 0, dp(26), dp(24))
-        addView(message, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        addView(column, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         visibility = View.GONE
         setOnScrollChangeListener { _, _, _, _, _ ->
             if (!updatingTranscript && !applyingScroll) followingLatest = atBottom()
             if (simple && readerOpen) clearHistory.visibility = if (hasHistoryNow && scrollY < dp(24)) View.VISIBLE else View.GONE
             if (simple) chatAvatar()
+            cancelLoadOlder() // asked for again just below, so older turns are added once the scrolling pauses
             updateLatestButton()
             this@MuseScreen.invalidate()
         }
@@ -1213,9 +1229,11 @@ internal class MuseScreen(
             if (event.actionMasked == MotionEvent.ACTION_DOWN) { linkDownX = event.x; linkDownY = event.y; linkDownAt = event.eventTime; holdChat(30000) }
             if (event.actionMasked == MotionEvent.ACTION_UP && event.eventTime - linkDownAt < 400 &&
                 kotlin.math.abs(event.x - linkDownX) < dp(12) && kotlin.math.abs(event.y - linkDownY) < dp(12)) {
-                val words = message.text as? Spanned; val lines = message.layout
-                if (words != null && lines != null) {
-                    val y = (event.y + scrollY - message.top - message.totalPaddingTop).toInt()
+                val onPage = (event.y + scrollY - column.top).toInt()
+                val block = (older.map { it.view } + message).firstOrNull { onPage in it.top until it.bottom }
+                val words = block?.text as? Spanned; val lines = block?.layout
+                if (block != null && words != null && lines != null) {
+                    val y = onPage - block.top - block.totalPaddingTop
                     if (y in 0..lines.height) {
                         val line = lines.getLineForVertical(y)
                         words.getSpans(lines.getLineStart(line), lines.getLineEnd(line), LinkSpan::class.java).firstOrNull()?.let {
@@ -1340,6 +1358,7 @@ internal class MuseScreen(
     fun showIdle() {
         conversation = false
         voiceIndicator = null
+        dropOlder()
         scroll.visibility = View.GONE
         latest.visibility = View.GONE
         hint.visibility = if (preferences.getBoolean("used_voice", false)) View.GONE else View.VISIBLE
@@ -1352,6 +1371,7 @@ internal class MuseScreen(
     fun showNotice(value: String) {
         voiceIndicator = null
         updatingTranscript = true
+        tailStart = -1; dropOlder()
         message.contentDescription = null
         // A notice is not a message: it stays centred, as before the bubbles moved to the sides.
         message.text = android.text.SpannableString(UiText.translate(context, value)).apply { setSpan(android.text.style.AlignmentSpan.Standard(android.text.Layout.Alignment.ALIGN_CENTER), 0, length, Spanned.SPAN_INCLUSIVE_INCLUSIVE) }
@@ -1382,11 +1402,13 @@ internal class MuseScreen(
         clearHistory.alpha = if (canClear) 1f else .35f
     }
 
-    private fun atBottom() = scroll.scrollY >= (message.height + scroll.paddingBottom - scroll.height).coerceAtLeast(0) - dp(2)
+    private fun bottomScroll() = (column.height + scroll.paddingBottom - scroll.height).coerceAtLeast(0)
+    private fun atBottom() = scroll.scrollY >= bottomScroll() - dp(2)
 
     private fun updateLatestButton() {
         latest.visibility = if (conversation && scroll.isShown && (!atBottom() || (readingText != null && readingPaused))) View.VISIBLE else View.GONE
         if (simple) clearHistory.visibility = if (hasHistoryNow && readerOpen && scroll.scrollY < dp(24)) View.VISIBLE else View.GONE
+        if (!olderPosted && canLoadOlder()) { olderPosted = true; postDelayed(loadOlder, 80) }
     }
 
     fun jumpToLatest() {
@@ -1395,7 +1417,7 @@ internal class MuseScreen(
         scroll.post {
             if (followingLatest) {
                 applyingScroll = true
-                scroll.scrollTo(0, (message.height + scroll.paddingBottom - scroll.height).coerceAtLeast(0))
+                scroll.scrollTo(0, bottomScroll())
                 applyingScroll = false
                 updateLatestButton()
             }
@@ -1435,6 +1457,105 @@ internal class MuseScreen(
             if (indicator == Phase.LISTENING && page == -1 && chatAuto) { chatAuto = false; setPage(0) } // listening: the Muse has the screen
         }
         voiceIndicator = indicator?.let { VoiceIndicator(it) }
+        cancelLoadOlder()
+        val removed = divide(history)
+        val transcript = compose(history, tailStart..history.lastIndex, indicator)
+        shownHistory = history; shownIndicator = indicator
+        message.contentDescription = if (indicator == null) null else transcript.toString().replace("\uFFFC",
+            UiText.translate(context, if (indicator == Phase.LISTENING) "Recording. Release to send." else "Transcribing voice note."))
+        updatingTranscript = true
+        val position = (scroll.scrollY - removed).coerceAtLeast(0)
+        message.text = transcript
+        showConversationArea()
+        if (simple) {
+            val last = history.lastOrNull()
+            val mark = history.size.toString() + "/" + (last?.user?.length ?: 0) + "/" + (last?.answer?.length ?: 0) + "/" + (indicator == Phase.THINKING)
+            val first = chatMark.isEmpty()
+            if (mark != chatMark) { chatMark = mark; if (!first && last != null && indicator != Phase.LISTENING) autoChat() }
+        }
+        scroll.post {
+            applyingScroll = true
+            if (readingText != null && !readingPaused) scrollToSpeech()
+            else if (followingLatest) scroll.scrollTo(0, bottomScroll())
+            else scroll.scrollTo(0, position)
+            applyingScroll = false
+            updatingTranscript = false
+            updateLatestButton()
+        }
+    }
+
+    // The page is one list of turns cut in two: the latest ones in [message], redrawn on every change, and older
+    // ones in blocks above it, added one at a time when the owner scrolls near the top. Drawing the whole history
+    // in one text view held the main thread for seconds.
+    private fun cancelLoadOlder() { removeCallbacks(loadOlder); olderPosted = false }
+    private fun canLoadOlder() = conversation && !updatingTranscript && olderFrom > 0 && tailStart < shownHistory.size &&
+        scroll.isShown && scroll.height > 0 && scroll.scrollY < scroll.height
+    /** Takes the older blocks off the page and returns how high they were. */
+    private fun dropOlder(): Int {
+        cancelLoadOlder()
+        val height = older.sumOf { it.view.height }
+        older.forEach { column.removeView(it.view) }
+        older.clear(); olderFrom = tailStart
+        return height
+    }
+    private fun copyOf(turns: List<ConversationTurn>) = turns.map { it.copy(replies = LinkedHashMap(it.replies)) }
+    private fun addBlock(history: List<ConversationTurn>, from: Int, to: Int, at: Int): TextView {
+        val view = Words().apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, message.textSize); setTextColor(message.textColors); typeface = message.typeface
+            includeFontPadding = false; setLineSpacing(message.lineSpacingExtra, 1f); gravity = message.gravity
+            // The room between two blocks is that between two messages in one text: an empty line.
+            val line = paint.fontMetricsInt.let { it.descent - it.ascent }
+            val below = if (simple) (line * 1.45f).toInt() + dp(6) - message.paddingTop else line + dp(6)
+            setPadding(message.paddingLeft, message.paddingTop, message.paddingRight, maxOf(below, message.paddingBottom))
+            text = compose(history, from until to, null)
+        }
+        older.add(at, OlderBlock(from, to, view, copyOf(history.subList(from, to))))
+        column.addView(view, at, android.widget.LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        return view
+    }
+    private fun addOlderAbove() {
+        val from = ChatLayout.chunkStart(shownHistory, olderFrom)
+        val view = addBlock(shownHistory, from, olderFrom, 0)
+        olderFrom = from
+        // Before the new block is first drawn, scroll by its height: the words on screen stay where they are.
+        scroll.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                scroll.viewTreeObserver.removeOnPreDrawListener(this)
+                applyingScroll = true
+                scroll.scrollTo(0, scroll.scrollY + view.height)
+                applyingScroll = false
+                updateLatestButton()
+                return true
+            }
+        })
+    }
+    /**
+     * Decides which turns [message] draws and brings the older blocks in line with [history], which may have
+     * grown or changed anywhere since. Returns the height taken off the top of the page.
+     */
+    private fun divide(history: List<ConversationTurn>): Int {
+        var removed = 0
+        val look = listOf(simple, sides, AvatarSync.accentBright(context), UiText.language(context), message.textSize, message.width)
+        if (look != olderLook) { removed += dropOlder(); olderLook = look }
+        val valid = tailStart == 0 || tailStart in 1 until history.size
+        // The tail may grow to twice its size before it is cut again, so that it is not cut at every message.
+        if (!valid || ChatLayout.cost(history, tailStart) > 2 * ChatLayout.CHUNK) {
+            val fresh = ChatLayout.chunkStart(history, history.size, least = 2)
+            // Someone reading further up keeps the page as it is: what leaves the tail becomes a block. At the
+            // latest message, or when too much came in at once for one block, the page starts again from the tail.
+            if (valid && fresh > tailStart && !followingLatest && ChatLayout.chunkStart(history, fresh, 2 * ChatLayout.CHUNK) <= tailStart) {
+                addBlock(history, tailStart, fresh, older.size); tailStart = fresh
+            } else if (!valid || fresh > tailStart) { tailStart = fresh; removed += dropOlder() }
+        }
+        for (block in older) {
+            val now = history.subList(block.from, block.to)
+            if (block.shown != now) { block.view.text = compose(history, block.from until block.to, null); block.shown = copyOf(now) }
+        }
+        return removed
+    }
+
+    /** The given turns of [history] as text with bubbles and pictures. [indicator] belongs to the very last turn. */
+    private fun compose(history: List<ConversationTurn>, turns: IntRange, indicator: Phase?): SpannableStringBuilder {
         val transcript = SpannableStringBuilder()
         val hsv = FloatArray(3).also { Color.colorToHSV(AvatarSync.accentBright(context), it) }
         val mine = AvatarSync.accentBright(context)
@@ -1511,7 +1632,8 @@ internal class MuseScreen(
             transcript.setSpan(RelativeSizeSpan(14.72f / message.textSize * resources.displayMetrics.scaledDensity), start, transcript.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             transcript.append("\n").append(body)
         }
-        history.forEachIndexed { index, turn ->
+        for (index in turns) {
+            val turn = history[index]
             val active = index == history.lastIndex && indicator != null
             val snapshot = if (simple) turn.user?.let { photoMarker.find(it) } else null
             if (snapshot != null) {
@@ -1541,28 +1663,7 @@ internal class MuseScreen(
             } else
             if (!(active && indicator == Phase.LISTENING)) section(turn.translationTarget?.let { "${UiText.translate(context, "번역")} · ${UiText.translate(context, it)}" } ?: "Muse", formatMuseAnswer(turn.answer.ifBlank { "…" }), orange)
         }
-        shownHistory = history; shownIndicator = indicator
-        message.contentDescription = if (indicator == null) null else transcript.toString().replace("\uFFFC",
-            UiText.translate(context, if (indicator == Phase.LISTENING) "Recording. Release to send." else "Transcribing voice note."))
-        updatingTranscript = true
-        val position = scroll.scrollY
-        message.text = transcript
-        showConversationArea()
-        if (simple) {
-            val last = history.lastOrNull()
-            val mark = history.size.toString() + "/" + (last?.user?.length ?: 0) + "/" + (last?.answer?.length ?: 0) + "/" + (indicator == Phase.THINKING)
-            val first = chatMark.isEmpty()
-            if (mark != chatMark) { chatMark = mark; if (!first && last != null && indicator != Phase.LISTENING) autoChat() }
-        }
-        scroll.post {
-            applyingScroll = true
-            if (readingText != null && !readingPaused) scrollToSpeech()
-            else if (followingLatest) scroll.scrollTo(0, (message.height + scroll.paddingBottom - scroll.height).coerceAtLeast(0))
-            else scroll.scrollTo(0, position)
-            applyingScroll = false
-            updatingTranscript = false
-            updateLatestButton()
-        }
+        return transcript
     }
 
     private var working = false
@@ -2117,9 +2218,21 @@ internal class MuseScreen(
             val stamp = file?.lastModified() ?: 0L
             if (file?.path == stillPath && stamp == stillStamp) return
             stillPath = file?.path; stillStamp = stamp
-            bitmap = file?.let { try { BitmapFactory.decodeFile(it.path) } catch (_: Exception) { null } } ?: builtIn
-            if (bitmap === builtIn) { stillPath = null; stillStamp = 0L }
+            if (file == null) { showStill(null); return }
+            // Decoded off the main thread. The picture before it stays until this one is ready.
+            Thread({
+                val decoded = try { BitmapFactory.decodeFile(file.path) } catch (_: Exception) { null }
+                // Another picture, or none, may have been asked for meanwhile.
+                post { if (file.path == stillPath && stamp == stillStamp) showStill(decoded) }
+            }, "avatar-still").start()
+        }
+        private fun showStill(decoded: Bitmap?) {
+            bitmap = decoded ?: builtIn
+            if (decoded == null) { stillPath = null; stillStamp = 0L }
             invalidate()
+            // These pages take the picture when they open, which can be before it is ready.
+            if (page == 1) toys.setPicture(stillBitmap())
+            if (page == 3) { voiceNotes.picture = stillBitmap(); voiceNotes.invalidate() }
         }
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         private val image = RectF()
