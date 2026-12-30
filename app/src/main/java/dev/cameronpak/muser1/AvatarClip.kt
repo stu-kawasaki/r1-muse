@@ -1,21 +1,31 @@
 package dev.cameronpak.muser1
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.media.MediaMetadataRetriever
 import java.io.File
 
 /**
  * When each distinct picture of a clip is due. Muse's clips are drawn at 16 pictures a second and stored at 24,
  * so every third frame repeats the one before and the rest are spaced 1, 2, 1, 2: played as stored, they judder.
+ *
+ * [kept] is every distinct picture; only each [every]th of them, from the first, is in memory and gets shown.
  */
-internal class ClipTiming(kept: List<Int>, frames: Int, private val frameMs: Float) {
+internal class ClipTiming(kept: List<Int>, frames: Int, private val frameMs: Float, every: Int = 1) {
     val durationMs = frames * frameMs
-    private val at = FloatArray(kept.size) { i ->
+    /** Worked out from all distinct pictures, so leaving some out moves none of the others. */
+    private val allAt = FloatArray(kept.size) { i ->
         val here = kept[i]; val before = kept.getOrNull(i - 1); val after = kept.getOrNull(i + 1)
         // Averaging with both neighbours evens out a 1, 2, 1, 2 run. A longer hold is meant, and stays.
         if (before != null && after != null && here - before <= 2 && after - here <= 2) (before + 2 * here + after) / 4f * frameMs
         else here * frameMs
+    }
+    private val at = FloatArray((kept.size + every - 1) / every) { allAt[it * every] }
+    /** Whether the clip keeps moving from this picture to the next one shown, with no hold in between. */
+    private val moving = BooleanArray(at.size) { i ->
+        (i * every until minOf((i + 1) * every, kept.size)).all { (kept.getOrNull(it + 1) ?: frames) - kept[it] <= 2 }
     }
     /** What to show at a moment: one picture, the one fading in over it, and how far in it is, 0 to 1. */
     class Shot(val picture: Int, val next: Int, val mix: Float, /** Until the fade starts, or 0 during one. */ val stillMs: Float)
@@ -24,13 +34,14 @@ internal class ClipTiming(kept: List<Int>, frames: Int, private val frameMs: Flo
         if (i > at.lastIndex) i = at.lastIndex
         val next = if (i == at.lastIndex) 0 else i + 1
         val due = if (next == 0) durationMs else at[next]
-        val fade = minOf(due - at[i], 2 * frameMs).coerceAtLeast(1f)
+        // Movement fades all the way from one picture to the next; after a hold only the last two frames do.
+        val fade = (if (moving[i]) due - at[i] else minOf(due - at[i], 2 * frameMs)).coerceAtLeast(1f)
         val mix = ((positionMs - (due - fade)) / fade).coerceIn(0f, 1f)
         return Shot(i, next, mix, (due - fade - positionMs).coerceAtLeast(0f))
     }
 }
 
-/** One of Muse's clips, read once into memory: the pictures that differ, and when each is due. */
+/** One of Muse's clips, read once into memory: every second of the pictures that differ, and when each is due. */
 internal class AvatarClip private constructor(val pictures: List<Bitmap>, val timing: ClipTiming) {
     val bytes = pictures.sumOf { it.allocationByteCount.toLong() }
     /** A clip made for a light screen fills its square with a pale colour; one made for a dark screen is black there. */
@@ -43,6 +54,8 @@ internal class AvatarClip private constructor(val pictures: List<Bitmap>, val ti
     }
     companion object {
         private const val STEP = 24
+        /** Of the pictures that differ, one in this many is kept in memory; the fades fill in for the others. */
+        private const val EVERY = 2
         /** Takes a second or two, so never on the main thread. Throws when the file cannot be read. */
         fun read(file: File): AvatarClip {
             val source = MediaMetadataRetriever()
@@ -57,11 +70,21 @@ internal class AvatarClip private constructor(val pictures: List<Bitmap>, val ti
                 // A few at a time: all of a clip's frames at once would take over 100 MB before the repeats are dropped.
                 for (start in 0 until frames step STEP) source.getFramesAtIndex(start, minOf(STEP, frames - start), wanted).forEachIndexed { i, frame ->
                     val look = sample(frame)
-                    if (last?.let { differs(it, look) } != false) { kept += start + i; pictures += frame; last = look } else frame.recycle()
+                    if (last?.let { differs(it, look) } != false) {
+                        if (kept.size % EVERY == 0) pictures += compact(frame)
+                        kept += start + i; last = look
+                    }
+                    frame.recycle()
                 }
-                return AvatarClip(pictures, ClipTiming(kept, frames, duration.toFloat() / frames))
+                return AvatarClip(pictures, ClipTiming(kept, frames, duration.toFloat() / frames, EVERY))
             } finally { source.release() }
         }
+        /**
+         * A copy in 16 bits a pixel, half the size, dithered so that soft shading does not turn into bands.
+         * Not decoded that way to begin with: [differs] looks for changes smaller than 16 bits can show.
+         */
+        private fun compact(frame: Bitmap): Bitmap = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.RGB_565)
+            .also { Canvas(it).drawBitmap(frame, 0f, 0f, Paint(Paint.DITHER_FLAG)) }
         private fun sample(frame: Bitmap): IntArray {
             val rows = frame.height / 6; val line = IntArray(frame.width); val out = IntArray(rows * (frame.width / 3))
             var n = 0

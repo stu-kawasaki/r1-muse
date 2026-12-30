@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Rect
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.View
@@ -55,7 +56,16 @@ internal class AvatarVideo(context: Context) : View(context) {
     private data class Key(val path: String, val stamp: Long)
     private fun key(file: File) = Key(file.path, file.lastModified())
 
-    private val reader = Executors.newSingleThreadExecutor()
+    /**
+     * All reading and decoding happens here; the main thread only gets finished clips. It gives way to the main thread
+     * when both want the processor. One step short of background priority, which can confine a thread to a few cores.
+     */
+    private val reader = Executors.newSingleThreadExecutor { work ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND + Process.THREAD_PRIORITY_MORE_FAVORABLE)
+            work.run()
+        }, "avatar-reader")
+    }
     /** Clips read so far, the one used longest ago first. */
     private val clips = LinkedHashMap<Key, AvatarClip>(8, .75f, true)
     private val reading = HashSet<Key>()
@@ -179,7 +189,7 @@ internal class AvatarVideo(context: Context) : View(context) {
 
     private companion object {
         const val CHANGE_MS = 180f
-        /** Room for the idle, working and waking clips. The r1 has 4 GB and this app is its home screen. */
-        const val KEEP_BYTES = 220_000_000L
+        /** Beyond this, clips no longer asked for are dropped. Those still asked for stay, even if they take more. */
+        const val KEEP_BYTES = 60_000_000L
     }
 }
